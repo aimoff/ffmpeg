@@ -3141,6 +3141,7 @@ static void eit_cb(MpegTSFilter *filter, const uint8_t *section, int section_len
     SectionHeader h1, *h = &h1;
     AVProgram *program;
     struct Program *prg;
+    struct ProgramStreams prg_st;
     int desc_len;
     char language[252];
 
@@ -3218,9 +3219,16 @@ static void eit_cb(MpegTSFilter *filter, const uint8_t *section, int section_len
     prg = get_program(ts, h->id);
     if (!prg)
         return;
+    if (prg && prg->nb_pids && prg->pids[0] != ts->current_pid)
+        return;
     if (h->version == prg->eit_version)
         return;
     prg->eit_version = h->version;
+
+    prg_st.nb_streams = prg ? prg->nb_streams : 0;
+    if (prg_st.nb_streams)
+        memcpy(prg_st.streams, prg->streams,
+               prg_st.nb_streams * sizeof(*prg_st.streams));
 
     /* skip ts_id, original_network_id, last_section_no, last_table_id */
     if (p + 6 > p_end)
@@ -3295,6 +3303,76 @@ static void eit_cb(MpegTSFilter *filter, const uint8_t *section, int section_len
                     if (!txt)
                         break;
                     av_dict_set(&program->metadata, "title", txt, 0);
+                    av_free(txt);
+                }
+                break;
+            case 0xc4:  /* ARIB STD B10 Audio component descriptor */
+                {
+                    int component_type, component_tag, stream_type, flags;
+                    AVStream *stream;
+                    char *txt;
+
+                    val = get8(&p, desc_end); /* stream_content 0x2: audio */
+                    if (val < 0 || (val & 0xF) != 0x2)
+                        break;
+                    component_type = get8(&p, desc_end);
+                    if (component_type < 0)
+                        break;
+                    component_tag = get8(&p, desc_end);
+                    if (component_tag < 0)
+                        break;
+
+                    stream = find_matching_stream(ts, 0, h->id,
+                                                  component_tag + 1, 0, &prg_st);
+                    if (!stream)
+                        break;
+
+                    stream_type = get8(&p, desc_end);
+                    if (stream_type < 0)
+                        break;
+
+                    if (component_type == 0x02) {
+                        uint8_t *sd;
+                        sd = av_packet_get_side_data(ts->pkt,
+                                 AV_PKT_DATA_JP_DUALMONO, NULL);
+                        if (sd == NULL ) {
+                            sd = av_packet_new_side_data(ts->pkt,
+                                     AV_PKT_DATA_JP_DUALMONO, 1);
+                            if (!sd)
+                                break;
+                            *sd = 0; /* initialize to main/left */
+                            ffstream(stream)->need_context_update = 1;
+                        }
+                    }
+#if 0
+                    av_dict_set_int(&stream->metadata, "isdmono",
+                                    (component_type == 0x02), 0);
+#endif
+
+                    val = get8(&p, desc_end); /* group_tag */
+                    if (val < 0)
+                        break;
+                    flags = get8(&p, desc_end);
+                    if (flags < 0)
+                        break;
+
+                    if (getlanguage(language, &p, desc_end) < 0)
+                        break;
+                    if (flags & 0x80) { /* ES_multi_lingual flag */
+                        language[3] = ',';
+                        if (getlanguage(language + 4, &p, desc_end) < 0)
+                            break;
+                        language[7] = '\0';
+                    } else {
+                        language[3] = '\0';
+                    }
+                    av_dict_set(&stream->metadata, "language", language, 0);
+                    stream->event_flags |= AVSTREAM_EVENT_FLAG_METADATA_UPDATED;
+
+                    txt = getstr8n(ts, &p, desc_end - p, NULL);
+                    av_log(ts->stream, AV_LOG_TRACE,
+                           "prog:%d audio[pid:0x%04x tag:0x%02x](%s) stream_type:%02x component_type:%02x %s\n",
+                           program->id, stream->id, component_tag, language, stream_type, component_type, txt);
                     av_free(txt);
                 }
                 break;
